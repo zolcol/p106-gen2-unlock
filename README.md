@@ -30,7 +30,7 @@ Mở khóa băng thông **PCIe 1.1 x16 ➔ PCIe 2.0 x16 (`5.0 GT/s x16`)** cho c
 ## Yêu cầu hệ thống
 
 - **GPU:** NVIDIA **P106-100 (`PCI\VEN_10DE&DEV_1C07`)** (khuyên cắm thẳng khe PCIe x16 của CPU, xuất hình hybrid qua iGPU/card phụ).
-- **Driver NVIDIA:** Đã cài bản driver mod cho P106-100 (đã kiểm chứng trên **417.22 WHQL**; với các phiên bản khác, script sẽ tự kiểm tra mẫu byte — nếu không khớp sẽ từ chối patch an toàn).
+- **Driver NVIDIA:** Đã cài bản driver mod cho P106-100 (đã kiểm chứng trên **417.22 WHQL** và **581.94**; với các nhánh 4xx/5xx khác, script tự dò cấu trúc hàm Pascal — nếu không khớp duy nhất 1 vị trí sẽ từ chối patch an toàn).
 - **Windows:** Windows 10/11 64-bit, **Secure Boot TẮT**, **Test Signing BẬT** (`bcdedit /set testsigning on` rồi restart trước khi cài).
 - **Python:** Python 3.8+ (tích hợp *Add Python to PATH*, chỉ dùng thư viện chuẩn — không cần `pip install`).
 - **Thư mục `drivers/`:** Chứa `WinRing0x64.sys` và `ThrottleStop.sys` (từ `skbskhud/p104-unlock-v3` / `kagenouReal/P2UNLOCK`).

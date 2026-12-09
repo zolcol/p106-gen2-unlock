@@ -85,15 +85,18 @@ def setup_utf8():
             pass
 
 
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
 def run_ps(script):
     return subprocess.run(
         ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script],
-        capture_output=True, text=True, errors="replace"
+        capture_output=True, text=True, errors="replace", creationflags=NO_WINDOW
     )
 
 
 def run_cmd(args):
-    return subprocess.run(args, capture_output=True, text=True, errors="replace")
+    return subprocess.run(args, capture_output=True, text=True, errors="replace", creationflags=NO_WINDOW)
 
 
 def is_admin():
@@ -222,10 +225,6 @@ def find_patch_site(data):
     """Locate the unique bifChangeBusSpeed Gen1->Gen2 dispatch site inside nvlddmkm.sys."""
     e_lfanew, exec_secs = parse_pe_exec_sections(data)
     reg_pat = struct.pack("<I", 0x0008C040)
-    pat_orig = bytes.fromhex("83E801744583E801743083F801741D")
-    pat_done = bytes.fromhex("83E801743583E801743083F801741D")
-    gen2_btr, gen2_bts = bytes.fromhex("0FBAF613"), bytes.fromhex("0FBAEE12")
-    gen1_btr, gen1_bts = bytes.fromhex("0FBAF612"), bytes.fromhex("0FBAEE13")
 
     matches = []
     seen_offsets = set()
@@ -238,25 +237,57 @@ def find_patch_site(data):
                 break
             pos = hit + 1
             win_end = min(end, hit + 0x100)
-            for state, pat in (("ORIGINAL_SUPPORTED", pat_orig), ("ALREADY_PATCHED", pat_done)):
-                idx = data.find(pat, hit, win_end)
-                if idx < 0:
+            for idx in range(hit, win_end - 15):
+                if data[idx] != 0x83 or data[idx + 2] != 0x01 or data[idx + 3] != 0x74:
                     continue
+                sub_rm = data[idx + 1]
+                if not (0xE8 <= sub_rm <= 0xEF):
+                    continue
+                cmp_rm = sub_rm + 0x10
+                if not (data[idx + 5] == 0x83 and data[idx + 6] == sub_rm and data[idx + 7] == 0x01 and data[idx + 8] == 0x74 and
+                        data[idx + 10] == 0x83 and data[idx + 11] == cmp_rm and data[idx + 12] == 0x01 and data[idx + 13] == 0x74):
+                    continue
+                d1, d2, d3 = data[idx + 4], data[idx + 9], data[idx + 14]
+                if d1 >= 0x80 or d2 >= 0x80 or d3 >= 0x80:
+                    continue
+                if not (d1 > d2 > d3):
+                    continue
+                if b"\xa8\x1f" not in data[max(rptr, idx - 32):idx]:
+                    continue
+                t1 = idx + 5 + d1
+                t2 = idx + 10 + d2
+                t3 = idx + 15 + d3
+                b2 = data[t2:t2 + 24]
+                b3 = data[t3:t3 + 24]
+                has_gen2 = any((bytes([0x0F, 0xBA, 0xF0 + r, 0x13]) in b2 and bytes([0x0F, 0xBA, 0xE8 + r, 0x12]) in b2) for r in range(8))
+                has_gen3 = struct.pack("<I", 0xFFF3FFFF) in b3
+                if not (has_gen2 and has_gen3):
+                    continue
+                patched_d1 = d2 + 5
+                if d1 == patched_d1:
+                    state = "ALREADY_PATCHED"
+                    orig_byte = d1
+                else:
+                    b1 = data[t1:t1 + 24]
+                    has_gen1 = any((bytes([0x0F, 0xBA, 0xF0 + r, 0x12]) in b1 and bytes([0x0F, 0xBA, 0xE8 + r, 0x13]) in b1) for r in range(8))
+                    if not has_gen1:
+                        continue
+                    state = "ORIGINAL_SUPPORTED"
+                    orig_byte = d1
                 patch_raw = idx + 4
                 if patch_raw in seen_offsets:
                     continue
-                gen2_blk = data[idx + 10 + 0x30:idx + 10 + 0x30 + 24]
-                gen1_blk = data[idx + 5 + 0x45:idx + 5 + 0x45 + 24]
-                if gen2_btr in gen2_blk and gen2_bts in gen2_blk and gen1_btr in gen1_blk and gen1_bts in gen1_blk:
-                    seen_offsets.add(patch_raw)
-                    matches.append({
-                        "state": state,
-                        "section": sec_name,
-                        "patch_raw": patch_raw,
-                        "patch_rva": va + (patch_raw - rptr),
-                        "context_hex": data[idx:idx + 15].hex(),
-                        "e_lfanew": e_lfanew,
-                    })
+                seen_offsets.add(patch_raw)
+                matches.append({
+                    "state": state,
+                    "section": sec_name,
+                    "patch_raw": patch_raw,
+                    "patch_rva": va + (patch_raw - rptr),
+                    "orig_byte": orig_byte,
+                    "patch_byte": patched_d1,
+                    "context_hex": data[idx:idx + 15].hex(),
+                    "e_lfanew": e_lfanew,
+                })
 
     if len(matches) == 0:
         return {"state": "UNSUPPORTED", "matches": []}
@@ -349,6 +380,26 @@ def overwrite_driver_file(src_path, dst_path):
     shutil.copyfile(src_path, dst_path)
     if sha256_file(src_path) != sha256_file(dst_path):
         raise RuntimeError("Hash mismatch after copying driver file")
+
+
+def replace_driver_and_reload(pnp_id, src_path, dst_path):
+    esc_id = pnp_id.replace("'", "''")
+    p1 = run_ps("Disable-PnpDevice -InstanceId '%s' -Confirm:$false" % esc_id)
+    if p1.returncode != 0:
+        raise RuntimeError("Disable-PnpDevice failed: %s" % p1.stderr.strip())
+    try:
+        for _ in range(12):
+            time.sleep(0.5)
+            q = run_cmd(["sc.exe", "query", "nvlddmkm"])
+            if "STOPPED" in q.stdout:
+                break
+        overwrite_driver_file(src_path, dst_path)
+    finally:
+        p2 = run_ps("Enable-PnpDevice -InstanceId '%s' -Confirm:$false" % esc_id)
+        if p2.returncode != 0:
+            raise RuntimeError("Enable-PnpDevice failed: %s" % p2.stderr.strip())
+    time.sleep(5.0)
+    return get_pnp_status(pnp_id)
 
 
 # ------------------------------------------------------- BYOVD Hardware I/O --
@@ -664,6 +715,8 @@ def cmd_check_binary(path):
         print("Section    : %s" % m["section"])
         print("Patch Raw  : 0x%X" % m["patch_raw"])
         print("Patch RVA  : 0x%X" % m["patch_rva"])
+        if "orig_byte" in m and "patch_byte" in m:
+            print("Patch Byte : 0x%02X -> 0x%02X" % (m["orig_byte"], m["patch_byte"]))
         print("Context    : %s" % m["context_hex"])
     return 0 if res["state"] in ("ORIGINAL_SUPPORTED", "ALREADY_PATCHED") else 1
 
@@ -885,24 +938,24 @@ def cmd_install():
         if not os.path.isfile(BACKUP_SYS):
             shutil.copyfile(sys_path, BACKUP_SYS)
             print("Saved pristine backup: %s" % BACKUP_SYS)
-        data[psite["patch_raw"]] = 0x35
+        data[psite["patch_raw"]] = psite["patch_byte"]
         with open(PATCHED_TMP, "wb") as f:
             f.write(data)
         recalc_pe_checksum(PATCHED_TMP)
         sig = sign_driver(PATCHED_TMP)
-        print("Patched 1 byte at 0x%X and signed: %s" % (psite["patch_raw"], sig))
+        print("Patched 1 byte at 0x%X (0x%02X -> 0x%02X) and signed: %s" % (
+            psite["patch_raw"], psite["orig_byte"], psite["patch_byte"], sig
+        ))
 
         write_policy_keys(reg_key)
         print("Wrote Registry policy keys (RMPcieLinkSpeed=1, RmForceEnableGen2=1, RmEnableGen2=1).")
 
-        overwrite_driver_file(PATCHED_TMP, sys_path)
-        st, prob = reload_p106_device(pnp_id)
+        st, prob = replace_driver_and_reload(pnp_id, PATCHED_TMP, sys_path)
         print("Reloaded P106-100 -> Status=%s Problem=%s" % (st, prob))
         if st != "OK" or prob != "CM_PROB_NONE":
             print("!! Driver failed to load (%s / %s) -> rolling back automatically!" % (st, prob))
-            overwrite_driver_file(BACKUP_SYS, sys_path)
             delete_policy_keys(reg_key)
-            st2, prob2 = reload_p106_device(pnp_id)
+            st2, prob2 = replace_driver_and_reload(pnp_id, BACKUP_SYS, sys_path)
             print("Rollback complete -> Status=%s Problem=%s" % (st2, prob2))
             return 1
     else:
@@ -953,9 +1006,8 @@ def cmd_uninstall():
     pnp_id = find_p106_pnp_id()
     sys_path = find_nvlddmkm_path()
     if os.path.isfile(BACKUP_SYS) and sys_path and pnp_id:
-        overwrite_driver_file(BACKUP_SYS, sys_path)
-        st, prob = reload_p106_device(pnp_id)
-        print("Restored original WHQL nvlddmkm.sys -> Status=%s Problem=%s" % (st, prob))
+        st, prob = replace_driver_and_reload(pnp_id, BACKUP_SYS, sys_path)
+        print("Restored original nvlddmkm.sys -> Status=%s Problem=%s" % (st, prob))
     else:
         print("Backup not found or driver path missing; skipped nvlddmkm.sys restore.")
     cleanup_temp_services()
